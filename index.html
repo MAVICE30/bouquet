@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ASCII lily bouquet</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE  tender, quiet, a gift
+   IDEA   a terminal that grows flowers out of characters
+   PICTURE the bouquet itself, typed from nothing on black
+   COLOUR black ground, lily reds, pinks, whites and yellows, stem greens
+   TYPE   JetBrains Mono for every glyph and control
+   LAYOUT full-screen canvas, one quiet control row at the bottom */
+:root{color-scheme:dark;--bg:#000;--ink:#e9e4d8;--dim:#7c776c;--line:#2a2824}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden}
+body{font:14px/1.4 "JetBrains Mono",ui-monospace,Menlo,Consolas,monospace}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:manipulation}
+.status{position:fixed;left:14px;top:12px;font-size:12px;color:var(--dim);pointer-events:none}
+.status b{color:var(--ink);font-weight:600}
+.ctl{position:fixed;left:50%;bottom:max(14px,env(safe-area-inset-bottom));transform:translateX(-50%);display:flex;flex-wrap:wrap;justify-content:center;gap:8px;width:min(560px,calc(100% - 24px))}
+.ctl button,.ctl input{height:44px;border-radius:10px;border:1px solid var(--line);background:rgba(16,15,13,.85);color:var(--ink);font:600 14px "JetBrains Mono",monospace;padding:0 14px}
+.ctl button{cursor:pointer}
+.ctl button:hover{background:#1d1b18}
+.ctl input{flex:1 1 180px;font-weight:400;font-size:16px}
+.ctl input::placeholder{color:var(--dim)}
+button:focus-visible,input:focus-visible{outline:2px solid #f2d27a;outline-offset:2px}
+</style>
+</head>
+<body>
+<canvas id="cv" aria-label="An ASCII lily bouquet growing"></canvas>
+<div class="status"><b>lily_bouquet.html</b> · <span id="st">growing</span></div>
+<div class="ctl">
+  <button id="replay">Replay</button>
+  <button id="fresh">New bouquet</button>
+  <input id="note" maxlength="40" placeholder="Write a note…" aria-label="Note under the bouquet">
+</div>
+<script>
+{
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const st = document.getElementById('st'), noteIn = document.getElementById('note');
+const RAMP = ".:-=+*ixoXO#%@";
+const SCRAMBLE = "01{}[]<>/\\|=+*#%&$@;:";
+
+// ---------- maths ----------
+const fr = x => x - Math.floor(x);
+const hk = k => fr(Math.sin(k * 91.17 + 7.3) * 43758.5453);
+const sm = x => { x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 * x); };
+const easeOut = x => { x = x < 0 ? 0 : x > 1 ? 1 : x; return 1 - (1 - x) ** 3; };
+const lerp = (a, b, t) => a + (b - a) * t;
+const mix = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+const hx = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+const prog = (t, s, d) => (t - s) / d;
+function rng(seed){ return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+// ---------- the grid ----------
+let W, H, cw, ch, cols, rows, S, CX, BY, font;
+let I, CR, CG, CB, born;
+function resize(){
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  font = Math.max(6, Math.min(9, Math.round(Math.min(W, H * .8) / 95)));
+  ctx.font = `${font}px "JetBrains Mono", ui-monospace, monospace`;
+  cw = ctx.measureText('M').width; ch = font * 1.02;
+  cols = Math.ceil(W / cw); rows = Math.ceil(H / ch);
+  const n = cols * rows;
+  I = new Float32Array(n); CR = new Float32Array(n); CG = new Float32Array(n); CB = new Float32Array(n);
+  born = new Float32Array(n).fill(-1);
+  S = Math.min(H * .72, W * 1.05); CX = W / 2; BY = H * .8;
+}
+addEventListener('resize', resize);
+
+function cellAt(u, v){
+  const c = Math.floor((CX + u * S) / cw), r = Math.floor((BY + v * S) / ch);
+  return c < 0 || c >= cols || r < 0 || r >= rows ? -1 : r * cols + c;
+}
+function plot(k, col, i){
+  if (k < 0) return;
+  I[k] = i; CR[k] = col[0]; CG[k] = col[1]; CB[k] = col[2];
+  if (born[k] < 0) born[k] = T;
+}
+// visit every cell whose centre lies in a box of scene coordinates
+function region(u0, v0, u1, v1, fn){
+  const c0 = Math.max(0, Math.floor((CX + u0 * S) / cw)), c1 = Math.min(cols - 1, Math.ceil((CX + u1 * S) / cw));
+  const r0 = Math.max(0, Math.floor((BY + v0 * S) / ch)), r1 = Math.min(rows - 1, Math.ceil((BY + v1 * S) / ch));
+  for (let r = r0; r <= r1; r++){
+    const v = ((r + .5) * ch - BY) / S;
+    for (let c = c0; c <= c1; c++) fn(r * cols + c, ((c + .5) * cw - CX) / S, v);
+  }
+}
+
+// ---------- the bouquet ----------
+const COLS = {
+  red: ['#d8322a', '#f07a4a'], magenta: ['#c8409a', '#f3a6d4'], white: ['#e9dcd6', '#fff6ec'],
+  orange: ['#e07b2a', '#f7c35a'], yellow: ['#e2c13a', '#fff0a0'], mauve: ['#b4558a', '#e7a1c3'],
+  peach: ['#e39a78', '#f7d4bf'], wine: ['#8f2e44', '#c86a7a'], rose: ['#e05570', '#f6b0b8'],
+};
+let flowers = [], leaves = [], seed = 1;
+
+function build(s){
+  seed = s; const R = rng(s);
+  const pick = a => a[Math.floor(R() * a.length)];
+  flowers = []; leaves = [];
+  const lilyCols = ['red', 'magenta', 'white', 'orange', 'yellow', 'mauve', 'peach', 'rose'];
+  const budCols = ['wine', 'yellow', 'orange', 'peach', 'mauve', 'red', 'white'];
+  // open lilies in a loose dome, buds above and at the edges
+  const nL = 7 + Math.floor(R() * 3), nB = 8 + Math.floor(R() * 4);
+  for (let i = 0; i < nL; i++){
+    const a = (i / (nL - 1) - .5) * 2.1 + (R() - .5) * .25;
+    const dist = .3 + R() * .22;
+    flowers.push({ kind: 'lily', hx: Math.sin(a) * dist * 1.05, hy: -.32 - Math.cos(a) * dist * .95 - R() * .12,
+      R: .12 + R() * .07, rot: R() * 6.28, ta: R() * 6.28, sq: .72 + R() * .28, col: COLS[pick(lilyCols)], ph: R() * 6.28 });
+  }
+  for (let i = 0; i < nB; i++){
+    const a = (i / (nB - 1) - .5) * 2.5 + (R() - .5) * .3;
+    const dist = .55 + R() * .3;
+    flowers.push({ kind: 'bud', hx: Math.sin(a) * dist * .85, hy: -.3 - Math.cos(a) * dist * .85,
+      L: .085 + R() * .05, Wd: .026 + R() * .014, col: COLS[pick(budCols)], ph: R() * 6.28 });
+  }
+  flowers.forEach(f => {
+    f.bx = (R() - .5) * .07; f.bend = (R() - .5) * .12;
+    f.t0 = .2 + R() * .9; f.dur = 1.4 + (-f.hy) * 1.6;
+    f.t1 = f.t0 + f.dur * .85; f.t2 = f.t1 + .5 + R() * 1.4;
+    f.g = [hx('#3f8a2c'), hx('#6fbf45'), hx('#a6dd6a')][Math.floor(R() * 3)];
+  });
+  flowers.sort((a, b) => (a.kind === 'bud' ? 0 : 1) - (b.kind === 'bud' ? 0 : 1) || a.R - b.R);
+  const nLeaf = 12 + Math.floor(R() * 5);
+  for (let i = 0; i < nLeaf; i++){
+    const dir = i % 2 ? 1 : -1, front = i > nLeaf * .55;
+    leaves.push({ dir, front, bx: (R() - .5) * .08, len: .18 + R() * .22, rise: .12 + R() * .35, out: .12 + R() * .3,
+      wd: front ? .018 + R() * .02 : .012 + R() * .022, t0: .6 + R() * 1.8, col: mix(hx('#2f6a22'), hx('#9fd65a'), R()), ph: R() * 6.28 });
+  }
+  T = 0; if (born) born.fill(-1); typed = 0;
+}
+
+// ---------- drawing the parts ----------
+let T = 0, gust = 0, gustDir = 1, typed = 0;
+const sway = (ph, h) => (Math.sin(T * .9 + ph) * .006 + gust * gustDir * .03 * Math.sin(T * 6 + ph)) * h;
+const bez = (a, b, c, t) => (1 - t) * (1 - t) * a + 2 * (1 - t) * t * b + t * t * c;
+
+function stemOf(f){
+  const sw = sway(f.ph, -f.hy), hx_ = f.hx + sw, hy = f.hy;
+  return { p0: [f.bx, 0], p1: [lerp(f.bx, hx_, .25) + f.bend, hy * .55], p2: [hx_, hy] };
+}
+function drawStem(f){
+  const g = easeOut(prog(T, f.t0, f.dur)); if (g <= 0) return;
+  const s = stemOf(f), step = (ch / S) * .45;
+  for (let t = 0; t <= g; t += step / Math.max(.3, -f.hy)){
+    const u = bez(s.p0[0], s.p1[0], s.p2[0], t), v = bez(s.p0[1], s.p1[1], s.p2[1], t);
+    const k = cellAt(u, v);
+    plot(k, f.g, .6 + .25 * hk(k));
+    plot(cellAt(u + cw / S, v), f.g.map(x => x * .8), .5);
+  }
+}
+function drawLeaf(l){
+  const g = easeOut(prog(T, l.t0, 1.6)); if (g <= 0) return;
+  const sw = sway(l.ph, l.rise) * .6;
+  const p0 = [l.bx, 0], p1 = [l.bx + l.dir * l.out * .3, -l.rise * .9], p2 = [l.bx + l.dir * l.out + sw, -l.rise + l.len * .4];
+  const step = (ch / S) * .4;
+  for (let s = 0; s <= g; s += step / l.len){
+    const u = bez(p0[0], p1[0], p2[0], s), v = bez(p0[1], p1[1], p2[1], s);
+    const du = bez(p0[0], p1[0], p2[0], s + .01) - u, dv = bez(p0[1], p1[1], p2[1], s + .01) - v, dl = Math.hypot(du, dv) || 1;
+    const nx = -dv / dl, ny = du / dl, w = l.wd * Math.pow(Math.sin(Math.PI * Math.min(1, s / Math.max(g, .01))), .7) * g;
+    const n = Math.max(1, Math.ceil(w * S / cw));
+    for (let j = -n; j <= n; j++){
+      const q = j / n, k = cellAt(u + nx * w * q, v + ny * w * q);
+      plot(k, Math.abs(q) < .2 ? mix(l.col, [220, 245, 170], .35) : l.col, .45 + .4 * (1 - Math.abs(q)) + .1 * hk(k));
+    }
+  }
+}
+function drawBud(f, size, tipU, tipV, au, av){
+  const L = f.L * size, Wd = f.Wd * size; if (L <= 0) return;
+  const nu = -av, nv = au, pad = L + Wd;
+  region(tipU - pad, tipV - pad, tipU + pad, tipV + pad, (k, u, v) => {
+    const dx = u - tipU, dy = v - tipV, s = (dx * au + dy * av) / L, w = (dx * nu + dy * nv) / Wd;
+    if (s < 0 || s > 1) return;
+    const prof = Math.pow(Math.sin(Math.PI * Math.min(1, s * 1.08 + .04)), .6) * (1 - .25 * s);
+    if (Math.abs(w) > prof) return;
+    if (s < .12){ plot(k, f.g, .7); return; }
+    const q = Math.abs(w) / prof, seam = Math.abs(q - .45) < .1 ? .7 : 1;
+    plot(k, mix(f.col[0], f.col[1], .5 * (1 - q) * s), (.45 + .45 * (1 - q)) * seam + .08 * hk(k));
+  });
+}
+function drawLily(f, b){
+  const s = stemOf(f), cx = s.p2[0], cy = s.p2[1], R = f.R * (.18 + .82 * b);
+  const ca = Math.cos(f.ta), sa = Math.sin(f.ta), c0 = hx(f.col[0]), c1 = hx(f.col[1]);
+  const sharp = 2 + 1.6 * (1 - b);
+  region(cx - R * 1.05, cy - R * 1.05, cx + R * 1.05, cy + R * 1.05, (k, u, v) => {
+    const dx = u - cx, dy = v - cy;
+    const x = dx * ca + dy * sa, y = (-dx * sa + dy * ca) / f.sq;
+    const r = Math.hypot(x, y) / R; if (r > 1) return;
+    const th = Math.atan2(y, x), fp = Math.abs(Math.cos(3 * (th - f.rot + b * .4)));
+    const edge = .14 + .86 * Math.pow(fp, sharp);
+    if (r > edge) return;
+    const vein = Math.pow(fp, 10), q = r / edge;
+    let col = mix(c0, c1, sm(1 - r * 1.9) * .85);
+    col = mix(col, c0.map(x => x * .7), sm(q - .55) * .5);
+    if (r < .5 && r > .12 && hk(k) > .92) col = col.map(x => x * .5);
+    if (q > .84 && r > .2){ plot(k, col.map(x => x * .45), .4); return; }   // petal outline
+    plot(k, col, .55 + .3 * (1 - q) + .3 * vein * (1 - r) + .1 * hk(k));
+  });
+  if (b < .35) return;
+  const sb = sm((b - .35) / .5), stem = [196, 220, 140], tip = [230, 120, 40];
+  for (let j = 0; j < 6; j++){
+    const a = f.rot + (j + .5) * Math.PI / 3, len = .62 * sb;
+    for (let t = .1; t <= len; t += .06){
+      const x = Math.cos(a) * t * R, y = Math.sin(a) * t * R * f.sq;
+      const u = cx + x * ca - y * sa, v = cy + x * sa + y * ca, k = cellAt(u, v);
+      plot(k, t > len - .07 ? tip : stem, t > len - .07 ? .95 : .7);
+    }
+  }
+}
+function drawFlower(f){
+  drawStem(f);
+  const g = prog(T, f.t0, f.dur); if (g < .82) return;
+  const s = stemOf(f);
+  const du = s.p2[0] - s.p1[0], dv = s.p2[1] - s.p1[1], dl = Math.hypot(du, dv);
+  const budSize = easeOut(prog(T, f.t1, .9));
+  if (f.kind === 'bud'){ drawBud(f, budSize, s.p2[0], s.p2[1], du / dl, dv / dl); return; }
+  const b = easeOut(prog(T, f.t2, 1.6));
+  if (b < .15) drawBud({ ...f, L: f.R * .9, Wd: f.R * .28, col: [hx(f.col[0]), hx(f.col[1])] }, budSize * (1 - b / .15 * .6), s.p2[0], s.p2[1], du / dl, dv / dl);
+  if (b > 0) drawLily(f, b);
+}
+
+// ---------- the frame ----------
+const quant = new Map();
+function colour(r, g, b){ const key = (r >> 4) << 8 | (g >> 4) << 4 | (b >> 4); let s = quant.get(key); if (!s){ s = `rgb(${(r >> 4) * 17},${(g >> 4) * 17},${(b >> 4) * 17})`; quant.set(key, s); } return s; }
+let last = performance.now(), endT = 0;
+function frame(now){
+  const dt = Math.min(.05, (now - last) / 1000); last = now; T += dt;
+  gust *= Math.pow(.25, dt);
+  I.fill(0);
+  for (const l of leaves) if (!l.front) drawLeaf(l);
+  for (const f of flowers) drawFlower(f);
+  for (const l of leaves) if (l.front) drawLeaf(l);
+
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  ctx.textBaseline = 'top';
+  const groups = new Map(), tick = Math.floor(T * 5);
+  for (let k = 0; k < I.length; k++){
+    let i = I[k]; if (i <= 0) continue;
+    const age = T - born[k];
+    let chr;
+    if (age < .35) chr = SCRAMBLE[Math.floor(hk(k + tick * 13.1) * SCRAMBLE.length)];
+    else { i += (hk(k + Math.floor(T * 3 + hk(k) * 3) * 7.7) - .5) * .12; chr = RAMP[Math.max(0, Math.min(RAMP.length - 1, Math.round((i - .25) / .75 * (RAMP.length - 1))))]; }
+    const lit = age < .35 ? 1.3 : .65 + .5 * Math.min(1, i);
+    const key = colour(Math.min(255, CR[k] * lit), Math.min(255, CG[k] * lit), Math.min(255, CB[k] * lit));
+    let a = groups.get(key); if (!a) groups.set(key, a = []);
+    a.push(k, chr);
+  }
+  for (const [key, a] of groups){
+    ctx.fillStyle = key;
+    for (let j = 0; j < a.length; j += 2){ const k = a[j]; ctx.fillText(a[j + 1], (k % cols) * cw, Math.floor(k / cols) * ch); }
+  }
+
+  // progress and the note
+  endT = Math.max(...flowers.map(f => f.kind === 'lily' ? f.t2 + 1.6 : f.t1 + .9));
+  const p = Math.min(1, T / endT);
+  st.textContent = p < 1 ? `growing ${Math.round(p * 100)}%` : 'in bloom';
+  const note = noteIn.value.trim();
+  if (note && T > endT - .4){
+    typed = Math.min(note.length, typed + dt * 18);
+    const txt = note.slice(0, Math.floor(typed)) + (Math.floor(T * 2) % 2 ? '_' : ' ');
+    ctx.font = `600 ${Math.round(font * 1.6)}px "JetBrains Mono", ui-monospace, monospace`;
+    ctx.fillStyle = '#f2e6c8'; ctx.textAlign = 'center';
+    ctx.fillText(txt, CX, BY + font * 2.2);
+    ctx.textAlign = 'start'; ctx.font = `${font}px "JetBrains Mono", ui-monospace, monospace`;
+  }
+  requestAnimationFrame(frame);
+}
+
+// ---------- controls ----------
+function seedFromHash(){ const m = /^#b(\d{1,9})$/.exec(location.hash); return m ? +m[1] : null; }
+document.getElementById('replay').onclick = () => build(seed);
+document.getElementById('fresh').onclick = () => {
+  const s = 1 + Math.floor(Math.random() * 999999); build(s);
+  try { history.replaceState(null, '', '#b' + s); } catch (e) { location.hash = 'b' + s; }
+};
+cv.addEventListener('pointerdown', e => { gust = 1; gustDir = e.clientX < W / 2 ? 1 : -1; });
+try { noteIn.value = localStorage.getItem('bouquet-note') || ''; } catch (e) {}
+noteIn.addEventListener('input', () => { typed = 0; try { localStorage.setItem('bouquet-note', noteIn.value); } catch (e) {} });
+addEventListener('hashchange', () => { const s = seedFromHash(); if (s && s !== seed) build(s); });
+
+resize();
+build(seedFromHash() || 20261202);
+document.fonts && document.fonts.ready.then(resize);
+requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
